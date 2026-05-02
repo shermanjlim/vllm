@@ -182,6 +182,14 @@ class SchedulerStats:
 
     kv_cache_usage: float = 0.0
 
+    # Cumulative count of KV cache blocks newly allocated since engine start
+    # (proxy for HBM write volume). Excludes prefix-cache hits.
+    kv_cache_blocks_allocated_total: int = 0
+
+    # Bytes written to HBM per newly-allocated KV cache block (constant across
+    # the engine's lifetime; summed across all kv-cache groups and layers).
+    kv_cache_block_size_bytes: int = 0
+
     prefix_cache_stats: PrefixCacheStats = field(default_factory=PrefixCacheStats)
     connector_prefix_cache_stats: PrefixCacheStats | None = None
 

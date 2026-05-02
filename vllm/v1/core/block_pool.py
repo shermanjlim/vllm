@@ -181,6 +181,10 @@ class BlockPool:
 
         self.metrics_collector = metrics_collector
 
+        # Cumulative count of blocks pulled from the free queue since startup.
+        # Proxy for HBM write volume; excludes prefix-cache hits (touch()).
+        self.num_blocks_allocated_total: int = 0
+
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
@@ -334,6 +338,7 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        self.num_blocks_allocated_total += len(ret)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:

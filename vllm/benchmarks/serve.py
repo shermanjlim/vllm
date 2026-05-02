@@ -162,6 +162,51 @@ async def fetch_spec_decode_metrics(
         return None
 
 
+async def fetch_kv_cache_alloc_metrics(
+    base_url: str, session: aiohttp.ClientSession
+) -> tuple[int, int] | None:
+    """Fetch KV cache allocation metrics from the server's Prometheus endpoint.
+
+    Returns (blocks_allocated_total, block_size_bytes), where blocks_allocated
+    is summed across engines (DP) and block_size_bytes is taken from any
+    engine (constant per model). Returns None if metrics are unavailable.
+    """
+    metrics_url = f"{base_url}/metrics"
+    try:
+        async with session.get(metrics_url) as response:
+            if response.status != 200:
+                return None
+            text = await response.text()
+
+            blocks_allocated = 0
+            block_size_bytes = 0
+            found = False
+
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if not parts:
+                    continue
+                with contextlib.suppress(ValueError):
+                    if line.startswith("vllm:kv_cache_blocks_allocated_total"):
+                        blocks_allocated += int(float(parts[-1]))
+                        found = True
+                    elif line.startswith("vllm:kv_cache_block_size_bytes"):
+                        # Constant across engines; just take any non-zero value.
+                        val = int(float(parts[-1]))
+                        if val > 0:
+                            block_size_bytes = val
+                        found = True
+
+            if not found:
+                return None
+            return blocks_allocated, block_size_bytes
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return None
+
+
 class TaskType(Enum):
     GENERATION = "generation"
     POOLING = "pooling"
@@ -783,6 +828,7 @@ async def benchmark(
     print(f"Maximum request concurrency: {max_concurrency}")
 
     spec_decode_metrics_before = await fetch_spec_decode_metrics(base_url, session)
+    kv_cache_alloc_before = await fetch_kv_cache_alloc_metrics(base_url, session)
 
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
 
@@ -868,6 +914,25 @@ async def benchmark(
     benchmark_duration = time.perf_counter() - benchmark_start_time
 
     spec_decode_metrics_after = await fetch_spec_decode_metrics(base_url, session)
+    kv_cache_alloc_after = await fetch_kv_cache_alloc_metrics(base_url, session)
+
+    kv_cache_alloc_stats: dict[str, Any] | None = None
+    if kv_cache_alloc_before is not None and kv_cache_alloc_after is not None:
+        delta_blocks = kv_cache_alloc_after[0] - kv_cache_alloc_before[0]
+        bytes_per_block = (
+            kv_cache_alloc_after[1] or kv_cache_alloc_before[1]
+        )
+        bytes_written = delta_blocks * bytes_per_block
+        mb_written = bytes_written / 1e6
+        write_rate_mbps = (
+            mb_written / benchmark_duration if benchmark_duration > 0 else 0.0
+        )
+        kv_cache_alloc_stats = {
+            "blocks_allocated": delta_blocks,
+            "bytes_per_block": bytes_per_block,
+            "mb_written": mb_written,
+            "write_rate_mbps": write_rate_mbps,
+        }
     spec_decode_stats: dict[str, Any] | None = None
     if spec_decode_metrics_before is not None and spec_decode_metrics_after is not None:
         delta_drafts = (
@@ -979,6 +1044,32 @@ async def benchmark(
             )
         )
 
+    if kv_cache_alloc_stats is not None:
+        print(
+            "{:<40} {:<10}".format(
+                "KV cache blocks allocated:",
+                kv_cache_alloc_stats["blocks_allocated"],
+            )
+        )
+        print(
+            "{:<40} {:<10}".format(
+                "KV cache bytes per block:",
+                kv_cache_alloc_stats["bytes_per_block"],
+            )
+        )
+        print(
+            "{:<40} {:<10.2f}".format(
+                "KV cache MB written:",
+                kv_cache_alloc_stats["mb_written"],
+            )
+        )
+        print(
+            "{:<40} {:<10.2f}".format(
+                "KV cache write rate (MB/s):",
+                kv_cache_alloc_stats["write_rate_mbps"],
+            )
+        )
+
     if isinstance(metrics, BenchmarkMetrics):
         result = {
             "duration": benchmark_duration,
@@ -1014,6 +1105,12 @@ async def benchmark(
 
     if rps_change_events:
         result["rps_change_events"] = rps_change_events
+
+    if kv_cache_alloc_stats is not None:
+        result["kv_cache_blocks_allocated"] = kv_cache_alloc_stats["blocks_allocated"]
+        result["kv_cache_bytes_per_block"] = kv_cache_alloc_stats["bytes_per_block"]
+        result["kv_cache_mb_written"] = kv_cache_alloc_stats["mb_written"]
+        result["kv_cache_write_rate_mbps"] = kv_cache_alloc_stats["write_rate_mbps"]
 
     if spec_decode_stats is not None:
         result["spec_decode_acceptance_rate"] = spec_decode_stats["acceptance_rate"]

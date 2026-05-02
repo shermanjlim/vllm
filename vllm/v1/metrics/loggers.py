@@ -526,6 +526,36 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             gauge_kv_cache_usage, per_engine_labelvalues
         )
 
+        counter_kv_cache_blocks_allocated = self._counter_cls(
+            name="vllm:kv_cache_blocks_allocated_total",
+            documentation=(
+                "Cumulative number of KV cache blocks newly allocated "
+                "(proxy for HBM write volume; excludes prefix-cache hits)."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_kv_cache_blocks_allocated = create_metric_per_engine(
+            counter_kv_cache_blocks_allocated, per_engine_labelvalues
+        )
+        # Tracks last absolute counter value seen per engine, so we can
+        # forward only deltas to the Prometheus Counter.
+        self._last_blocks_allocated: dict[int, int] = {
+            idx: 0 for idx in engine_indexes
+        }
+
+        gauge_kv_cache_block_size_bytes = self._gauge_cls(
+            name="vllm:kv_cache_block_size_bytes",
+            documentation=(
+                "Bytes written to HBM per newly-allocated KV cache block "
+                "(constant for the lifetime of the engine)."
+            ),
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_kv_cache_block_size_bytes = create_metric_per_engine(
+            gauge_kv_cache_block_size_bytes, per_engine_labelvalues
+        )
+
         if envs.VLLM_COMPUTE_NANS_IN_LOGITS:
             counter_corrupted_requests = self._counter_cls(
                 name="vllm:corrupted_requests",
@@ -1079,6 +1109,17 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.num_skipped_waiting_reqs
             )
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+
+            cur_blocks_allocated = scheduler_stats.kv_cache_blocks_allocated_total
+            delta_blocks = max(
+                0, cur_blocks_allocated - self._last_blocks_allocated[engine_idx]
+            )
+            if delta_blocks:
+                self.counter_kv_cache_blocks_allocated[engine_idx].inc(delta_blocks)
+            self._last_blocks_allocated[engine_idx] = cur_blocks_allocated
+            self.gauge_kv_cache_block_size_bytes[engine_idx].set(
+                scheduler_stats.kv_cache_block_size_bytes
+            )
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries

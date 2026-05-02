@@ -81,6 +81,12 @@ class Scheduler(SchedulerInterface):
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.kv_cache_config = kv_cache_config
+        # Bytes written to HBM when one logical KV cache block is filled.
+        # Summed across all layers in every kv-cache group.
+        self.kv_cache_block_size_bytes: int = sum(
+            len(g.layer_names) * g.kv_cache_spec.page_size_bytes
+            for g in kv_cache_config.kv_cache_groups
+        )
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
@@ -1965,6 +1971,10 @@ class Scheduler(SchedulerInterface):
             num_waiting_reqs=len(self.waiting),
             num_skipped_waiting_reqs=len(self.skipped_waiting),
             kv_cache_usage=self.kv_cache_manager.usage,
+            kv_cache_blocks_allocated_total=(
+                self.kv_cache_manager.block_pool.num_blocks_allocated_total
+            ),
+            kv_cache_block_size_bytes=self.kv_cache_block_size_bytes,
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
             kv_cache_eviction_events=eviction_events,
